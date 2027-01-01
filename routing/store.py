@@ -327,6 +327,16 @@ class Router:
             self.db.execute("UPDATE agents SET status=?, reserved_by=NULL WHERE name=?",
                             (status, agent["name"]))
 
+    def withdraw_idle(self, token):
+        """Stop claiming on an idle signal the host no longer vouches for.
+
+        Only 'idle' becomes 'busy'. 'offline' stays, and nothing reads as abandoned.
+        """
+        with self._tx():
+            agent = self._verify(token)
+            self.db.execute("UPDATE agents SET status='busy', reserved_by=NULL "
+                            "WHERE name=? AND status='idle'", (agent["name"],))
+
     # ---- intake and lead decisions ----------------------------------------
 
     def submit(self, token, *, role, origin, payload, dedupe_key, deadline, assignee=None):
