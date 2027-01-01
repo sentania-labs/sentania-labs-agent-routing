@@ -1,0 +1,108 @@
+name: Release package
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    # DISABLED. Remove only after every prerequisite in RELEASE.md is confirmed.
+    # The sign and publish jobs need this one, so they are skipped with it.
+    if: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a version tag on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_TYPE" == tag ]]
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - name: Test and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test on the worker's Python, from the runner's cache.
+          python=$(find "$RUNNER_TOOL_CACHE/Python" -path '*/3.14.*/x64/bin/python3.14' | sort -V | tail -n1)
+          [[ -n "$python" ]]
+          "$python" -B -m unittest discover
+          "$python" -B package_release.py --version "$GITHUB_REF_NAME" \
+            --commit "$(git rev-parse HEAD)" --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Holds the signing key. It checks out and runs no repository code.
+    environment: release
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: dist
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign privately and verify
+        shell: bash
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          COSIGN_PUBLIC_KEY: ${{ vars.COSIGN_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          cd dist
+          archive="agent-routing-$GITHUB_REF_NAME.tar.gz"
+          sha256sum --check --strict "$archive.sha256"
+          # No transparency log entry and no certificate authority.
+          cosign sign-blob --yes --key env://COSIGN_PRIVATE_KEY \
+            --use-signing-config=false --tlog-upload=false \
+            --new-bundle-format --bundle "$archive.sigstore.json" "$archive"
+          # Fails unless the secret key matches the public key consumers are given.
+          printf '%s\n' "$COSIGN_PUBLIC_KEY" > "$RUNNER_TEMP/cosign.pub"
+          cosign verify-blob --offline --key "$RUNNER_TEMP/cosign.pub" --insecure-ignore-tlog=true \
+            --new-bundle-format --bundle "$archive.sigstore.json" "$archive"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signature
+          path: dist/*.sigstore.json
+          if-no-files-found: error
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Only this job can write to the repository. It never sees the signing key.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signature
+          path: dist
+      - name: Create the GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="dist/agent-routing-$GITHUB_REF_NAME.tar.gz"
+          gh release create "$GITHUB_REF_NAME" \
+            "$archive" "$archive.sha256" "$archive.sigstore.json" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes "Built from $GITHUB_SHA. Verify as in RELEASE.md."
