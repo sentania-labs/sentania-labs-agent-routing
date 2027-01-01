@@ -94,6 +94,32 @@ router.report(token, task_id, attempt_id, kind, evidence, report_key,
 - `resolve-report` cannot accept; it can only dismiss. To verify the same evidence again,
   report it under a new key. If the lease has expired, dismiss and then `assign`.
 
+## Commitments
+
+`routing.commitments.CommitmentRouter` adds what a lead owes beyond execution. It needs
+`supervised=True` and pins its own `user_version` (3003), so a plain `Router` cannot open it.
+`submit` is refused.
+
+- A lead records a root only under a single-use `grant_root` from the host, which fixes the
+  originating route and caps authority and deadline. A child is offered to another role,
+  returns to its parent, and cannot exceed either. The child lead's `authorize` is its
+  acceptance. A held parent blocks child authorization, dispatch and closure.
+- Closing a root needs a summary that `approve_summary` accepts. Only it leaves the router.
+- `channel.send(route, {task, attempt, route, digest, summary})` returns a receipt, and
+  `channel.confirm(receipt)` must return exactly `{task, attempt, route, digest}`. The
+  digest is fixed at closure. Overlapping `deliver_returns` calls send once.
+- A worker's verified completion moves a commitment to `verifying`. Only the accountable
+  lead's `close_commitment`, checked by the verifier (context `attempt` is 0), completes it.
+- Open dependencies, unanswered decisions and unverified children block closure.
+- A root is `closed` only after `deliver_returns` gets the route to confirm a receipt.
+- `register`, wake flags, incident correlation, answers and returns need the `registrar`
+  object the host passed in.
+- A supervision incident is tied to one task attempt, once. The lead's `pickup_incident`
+  ends only that wake obligation; a replaced attempt cannot, and no task state changes.
+  Pickup also needs the host's `process_check`: the worker's live process must be the one
+  the attempt was dispatched to.
+- A worker's report on the current attempt ends that attempt's `wake_unavailable` only.
+
 ## Holds
 
 A late completion or block puts the task on hold. While held, nothing is dispatched and no
