@@ -40,8 +40,59 @@ resubmits never change authorization.
   three attempts, then `undeliverable`.
 - Identity, authorization, assignment and task revision are rechecked at send, and again
   by the local inbox in the same transaction as the insert. A refusal there uses no retry.
+- The local inbox also requires an unexpired send lease, so nothing is inserted once a send
+  is `uncertain`.
+- A report moves a task only while the lead binding is available; otherwise it raises and
+  writes nothing. After the owner lease expires, `renew` is refused and a completion or
+  block is held for the lead.
+- `renew` is refused while the task is held, and the lease is left as it was.
+- `unblock` is refused while the task is held or after the owner was replaced.
+- An embedder may pass `Router(verifier=...)` to check completion evidence. It runs outside
+  the transaction. If the task, reporter or binding changed meanwhile, or the verifier
+  raised, an otherwise applicable report is refused and nothing is written: report again.
+  Any answer but `True` records the report as `unverified`. The CLI configures none.
 - Inbox messages belong to one identity generation. A replacement agent sees none of its
   predecessor's.
+
+## Supervised mode
+
+`Router(path, supervised=True, verifier=...)`. The default, `supervised=False`, is the
+prototype's behavior.
+
+The mode is pinned in the database by whoever creates it (`user_version` 1003 supervised,
+3 unsupervised), in the same transaction as the schema:
+
+- `supervised=True` needs a new or completely empty database, or one already supervised.
+  An unsupervised database is never converted, even one with no tasks.
+- Opening a supervised database without `supervised=True` raises `RoutingError`. **That
+  includes the CLI, which cannot use a supervised database.** Leads, dispatchers and
+  workers all go through the API.
+- A refused open changes nothing. Of concurrent first opens in different modes, one mode
+  wins and the other is refused.
+- The verifier is not stored. Each instance that accepts completions must be given one.
+- Anyone who can write the database file can change the pin.
+
+The verifier gets `task`, `attempt`, `agent`, `generation`, `revision` and `payload`.
+When `expected_revision` is given, `revision` equals it.
+
+```python
+router.report(token, task_id, attempt_id, kind, evidence, report_key,
+              expected_revision=router.show(task_id)["revision"])
+```
+
+- `expected_revision` is required. A stale one raises `Conflict` and writes nothing,
+  including when it went stale during verification.
+- An exact retry (same key, kind, evidence and attempt) is answered first, whatever the
+  revision. It returns `duplicate` only if the original took effect. Otherwise it returns
+  the original disposition: `late`, `unverified`, `held`, `stale_identity`, `unsent` or
+  `dismissed`.
+- **Success is `applied` or `duplicate`. Treat every other result as not done.**
+- A completion applies only with a configured verifier that returns `True`, on the current
+  attempt, in state `acked`, from its current assignee and owner, with a live lease and no
+  hold. Without a verifier, an otherwise applicable completion raises and writes nothing.
+- A `parked` or `undeliverable` task takes no report from an earlier attempt.
+- `resolve-report` cannot accept; it can only dismiss. To verify the same evidence again,
+  report it under a new key. If the lease has expired, dismiss and then `assign`.
 
 ## Holds
 

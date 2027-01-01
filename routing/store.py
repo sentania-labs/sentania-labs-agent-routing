@@ -1,8 +1,9 @@
 """The routing state machine. Every state change is one BEGIN IMMEDIATE transaction.
 
-The only work done outside a transaction is Transport.send. 'sending' and send_open are
-committed before it is called. send_open stays set until the operation is known to be
-over, and no new attempt is claimed for a task while it is set.
+The only work done outside a transaction is Transport.send and the optional evidence
+verifier. 'sending' and send_open are committed before send is called. send_open stays set
+until the operation is known to be over, and no new attempt is claimed for a task while it
+is set. A verifier's answer is used only if what it was asked about has not changed.
 """
 import hashlib
 import json
@@ -40,6 +41,8 @@ class Fenced(NotDelivered):
 
 TERMINAL = ("completed", "denied", "cancelled")
 SCHEMA_VERSION = 3
+# The same schema, pinned to supervised mode. Code that does not know it refuses to open it.
+SUPERVISED_VERSION = 1000 + SCHEMA_VERSION
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS agents(
@@ -111,9 +114,17 @@ def _text(value, name):
 
 
 class Router:
-    def __init__(self, path, clock=time.time, *, bindings=None, claim_lease=30,
-                 ack_timeout=300, owner_lease=900, escalation_ack_timeout=300, max_attempts=3):
+    def __init__(self, path, clock=time.time, *, bindings=None, verifier=None, supervised=False,
+                 claim_lease=30, ack_timeout=300, owner_lease=900, escalation_ack_timeout=300,
+                 max_attempts=3):
+        """`verifier(context, evidence)` checks a completion; only True lets it apply.
+
+        `supervised` tightens report and resolve_report. It is pinned in a new database, and
+        opening a database in the other mode raises RoutingError. See README.
+        """
         self.clock = clock
+        self.verifier = verifier
+        self.supervised = supervised
         self.bindings = bindings if bindings is not None else FileBindings()
         self.claim_lease = claim_lease
         self.ack_timeout = ack_timeout
@@ -122,16 +133,46 @@ class Router:
         self.max_attempts = max_attempts
         self.db = sqlite3.connect(path, timeout=30, isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version != SCHEMA_VERSION and self.db.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='tasks'").fetchone():
+        try:
+            self._open_database()
+        except BaseException:
             self.db.close()
-            raise RoutingError("database has an incompatible schema")
-        self.db.execute("PRAGMA journal_mode=WAL")
+            raise
+
+    def _open_database(self):
+        # Concurrent first opens can report 'locked' without waiting, notably at the
+        # switch to WAL. Both steps are safe to repeat.
+        give_up = time.monotonic() + 30
+        while True:
+            try:
+                self._pin_mode()
+                self.db.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or time.monotonic() > give_up:
+                    raise
+                time.sleep(0.01)
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.executescript(SCHEMA)
-        self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def _pin_mode(self):
+        """Check and create in one transaction. A refused database is left untouched."""
+        pinned = SUPERVISED_VERSION if self.supervised else SCHEMA_VERSION
+        with self._tx():
+            version = self._one("PRAGMA user_version")[0]
+            if version != pinned:
+                if self.supervised:  # only a database with nothing in it
+                    usable = version == 0 and not self._one("SELECT 1 FROM sqlite_master")
+                else:
+                    usable = version != SUPERVISED_VERSION and not self._one(
+                        "SELECT 1 FROM sqlite_master WHERE name='tasks'")
+                if not usable:
+                    raise RoutingError("database has an incompatible schema or supervised mode")
+            for statement in SCHEMA.split(";"):  # executescript would commit early
+                if statement.strip():
+                    self.db.execute(statement)
+            if version != pinned:
+                self.db.execute(f"PRAGMA user_version={pinned}")
 
     def close(self):
         self.db.close()
@@ -143,10 +184,11 @@ class Router:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
+            self.db.execute("COMMIT")
         except BaseException:
-            self.db.execute("ROLLBACK")
+            if self.db.in_transaction:  # a failed COMMIT must not leave it open
+                self.db.execute("ROLLBACK")
             raise
-        self.db.execute("COMMIT")
 
     def _one(self, sql, *args):
         return self.db.execute(sql, args).fetchone()
@@ -185,6 +227,10 @@ class Router:
 
     def _lead(self, role):
         """The enrolled agent matching the trusted binding, or BindingUnavailable."""
+        return self._bound(role)[0]
+
+    def _bound(self, role):
+        """(lead row, token digest) from a single read of the binding."""
         name, digest = self.bindings.binding(role)
         row = self._one(
             "SELECT a.* FROM agents a JOIN credentials c ON c.name=a.name AND "
@@ -192,7 +238,7 @@ class Router:
             name, role, digest)
         if row is None:
             raise BindingUnavailable(f"the bound lead for {role} is not enrolled")
-        return row
+        return row, digest
 
     def _available_lead(self, role):
         try:
@@ -215,9 +261,8 @@ class Router:
 
     def _as_lead(self, token, task_id, revision=None):
         agent, task = self._verify(token), self._task(task_id)
-        lead = self._lead(task["role"])
-        if (agent["name"] != lead["name"]
-                or token_hash(token) != self.bindings.binding(task["role"])[1]):
+        lead, digest = self._bound(task["role"])
+        if agent["name"] != lead["name"] or token_hash(token) != digest:
             raise IdentityError(f"only the {task['role']} lead may do this")
         if revision is not None and task["revision"] != revision:
             raise Conflict(f"revision {revision} is stale; task is at {task['revision']}")
@@ -368,6 +413,11 @@ class Router:
             lead, task = self._as_lead(token, task_id, revision)
             if task["state"] != "blocked":
                 raise Conflict("task is not blocked")
+            if task["hold"]:
+                raise Conflict("resolve the held report first")
+            if (task["authorization"] != "granted"
+                    or self._agent(task["owner"])["generation"] != task["owner_generation"]):
+                raise Conflict("the owner was replaced or lacks authority; reassign")
             self._set(task_id, state="acked", epoch=task["epoch"] + 1,
                       deadline=self._future(deadline), lease_until=self.clock() + self.owner_lease,
                       next_action="owner: continue under the lead's decision")
@@ -424,35 +474,51 @@ class Router:
             agent, task = self._verify(token), self._task(task_id)
             if (task["state"] not in ("acked", "blocked") or task["owner"] != agent["name"]
                     or task["owner_generation"] != agent["generation"]
+                    or task["assignee"] != agent["name"]
+                    or task["authorization"] != "granted"
                     or task["attempt_id"] != attempt_id):
                 raise Conflict("not the current owner of an active attempt")
+            if task["hold"]:
+                raise Conflict("the task is held for the lead")
+            if task["lease_until"] <= self.clock():
+                raise Conflict("the owner lease expired")
+            self._lead(task["role"])
             self.db.execute("UPDATE tasks SET lease_until=? WHERE id=?",
                             (self.clock() + self.owner_lease, task_id))
             self._log(task_id, agent["name"], "renew")
 
-    def report(self, token, task_id, attempt_id, kind, evidence, report_key=None):
+    def report(self, token, task_id, attempt_id, kind, evidence, report_key=None, *,
+               expected_revision=None):
         """Record an ack/complete/blocked/reject report and return its disposition.
 
-        Reports that cannot be applied are kept, never dropped.
+        Reports that cannot be applied are kept, never dropped. An exact retry is answered
+        before `expected_revision` is checked; a stale revision raises Conflict and writes
+        nothing.
         """
+        if self.supervised and expected_revision is None:
+            raise RoutingError("expected_revision is required in supervised mode")
         if kind not in ("ack", "complete", "blocked", "reject"):
             raise RoutingError("unknown report kind")
         _text(evidence, "evidence")
+        if report_key and report_key.startswith("delivery:"):
+            raise RoutingError("report keys starting 'delivery:' are reserved")
+        checked = None
+        if kind == "complete" and self.verifier is not None:
+            checked = self._check_evidence(token, task_id, attempt_id, kind, evidence, report_key,
+                                           expected_revision)
         with self._tx():
-            agent, generation = self._identify(token)
+            agent, generation, task, attempt, key, seen = self._report_context(
+                token, task_id, attempt_id, kind, evidence, report_key)
             name = agent["name"]
-            task = self._task(task_id)
-            attempt = self._attempt(attempt_id)
-            if attempt is None or attempt["task_id"] != task_id or attempt["recipient"] != name:
-                raise IdentityError("that attempt was not sent to you")
-            key = report_key or token_hash(json.dumps(
-                [attempt_id, kind, evidence, task["epoch"]]))
-            seen = self._one("SELECT * FROM reports WHERE task_id=? AND agent=? AND "
-                             "generation=? AND report_key=?", task_id, name, generation, key)
             if seen is not None:
                 if (seen["kind"], seen["evidence"], seen["attempt_id"]) != (kind, evidence, attempt_id):
                     raise Conflict("report key reused with different content")
+                if self.supervised and seen["disposition"] not in ("applied", "accepted"):
+                    return seen["disposition"]  # a retry of a refusal is not a success
                 return "duplicate"
+            if expected_revision is not None and task["revision"] != expected_revision:
+                raise Conflict(f"revision {expected_revision} is stale; "
+                               f"task is at {task['revision']}")
             if attempt["send_lease"] is None:  # never entered sending: authorizes nothing
                 self._record(task_id, attempt_id, name, generation, kind, evidence, key, "unsent")
                 self._log(task_id, name, f"report:{kind}", "unsent")
@@ -460,10 +526,27 @@ class Router:
 
             current = (generation == agent["generation"]
                        and task["state"] not in TERMINAL
+                       and task["authorization"] == "granted"
                        and task["attempt_id"] == attempt_id
                        and attempt["recipient_generation"] == generation
                        and name in (task["owner"], task["assignee"]))
-            disposition = self._apply(task, agent, attempt_id, kind, evidence) if current else None
+            lapsed = task["state"] in ("acked", "blocked") and task["lease_until"] <= self.clock()
+
+            def verified():
+                if kind != "complete":
+                    return True
+                if self.verifier is None:
+                    if self.supervised:
+                        raise RoutingError("supervised completion requires a verifier")
+                    return True
+                if checked is None or checked[0] != self._fence(task, agent):
+                    raise Conflict("state changed during evidence verification; report again")
+                if checked[2] is not None:
+                    raise RoutingError("evidence could not be verified") from checked[2]
+                return checked[1] is True
+
+            disposition = (self._apply(task, agent, attempt_id, kind, evidence, verified)
+                           if current and not lapsed else None)
             holds = False
             if disposition is None:
                 disposition = "stale_identity" if generation != agent["generation"] else "late"
@@ -480,20 +563,71 @@ class Router:
             self._log(task_id, name, f"report:{kind}", disposition)
         return disposition
 
+    def _report_context(self, token, task_id, attempt_id, kind, evidence, report_key):
+        """What a report is judged against. Call inside a transaction."""
+        agent, generation = self._identify(token)
+        task = self._task(task_id)
+        attempt = self._attempt(attempt_id)
+        if (attempt is None or attempt["task_id"] != task_id
+                or attempt["recipient"] != agent["name"]):
+            raise IdentityError("that attempt was not sent to you")
+        key = report_key or token_hash(json.dumps([attempt_id, kind, evidence, task["epoch"]]))
+        seen = self._one("SELECT * FROM reports WHERE task_id=? AND agent=? AND "
+                         "generation=? AND report_key=?", task_id, agent["name"], generation, key)
+        return agent, generation, task, attempt, key, seen
+
+    def _fence(self, task, agent):
+        """Changes if the task, the reporting process or the lead binding does."""
+        try:
+            binding = tuple(self.bindings.binding(task["role"]))
+        except BindingUnavailable:
+            binding = None
+        return task["revision"], agent["generation"], binding
+
+    def _check_evidence(self, token, task_id, attempt_id, kind, evidence, report_key,
+                        expected_revision):
+        """Run the verifier with no transaction held. Returns (fence, verdict, error)."""
+        with self._tx():
+            agent, generation, task, _, _, seen = self._report_context(
+                token, task_id, attempt_id, kind, evidence, report_key)
+            if (seen is not None or generation != agent["generation"]
+                    or expected_revision not in (None, task["revision"])):
+                return None  # none of these can be applied
+            fence = self._fence(task, agent)
+            context = {"task": task_id, "attempt": attempt_id, "agent": agent["name"],
+                       "generation": generation, "revision": task["revision"],
+                       "payload": task["payload"]}
+        try:
+            return fence, self.verifier(context, evidence), None
+        except Exception as exc:  # matters only if the report would otherwise apply
+            return fence, None, exc
+
     def _record(self, task_id, attempt_id, agent, generation, kind, evidence, key, disposition,
                 holds=False):
+        # A plain INSERT: a duplicate rolls back whatever this transaction changed.
         self.db.execute(
-            "INSERT OR IGNORE INTO reports(task_id,attempt_id,agent,generation,kind,evidence,"
+            "INSERT INTO reports(task_id,attempt_id,agent,generation,kind,evidence,"
             "report_key,disposition,received,holds) VALUES(?,?,?,?,?,?,?,?,?,?)",
             (task_id, attempt_id, agent, generation, kind, evidence, key, disposition,
              self.clock(), int(holds)))
 
-    def _apply(self, task, agent, attempt_id, kind, evidence):
-        """Apply a current report. Returns None if the state does not allow it."""
+    def _apply(self, task, agent, attempt_id, kind, evidence, verified):
+        """Apply a current report. Returns None if the state does not allow it.
+
+        Nothing moves without an available lead binding (BindingUnavailable, nothing written).
+        """
         task_id, state, name = task["id"], task["state"], agent["name"]
         # 'parked' is reachable with a current attempt after a failed or reconciled send;
         # a report then proves it did arrive, so accept it rather than send again.
         in_flight = state in ("sending", "delivered", "uncertain", "parked", "undeliverable")
+        if self.supervised:
+            # A parked task may have been reassigned, even to the same name. Only a new
+            # dispatch revives it, and only its acknowledged assignee can close it.
+            in_flight = state in ("sending", "delivered", "uncertain")
+            if kind == "complete" and not (
+                    state == "acked" and name == task["assignee"] == task["owner"]
+                    and task["owner_generation"] == agent["generation"]):
+                return None
         # A held task changes only by an explicit lead decision.
         if task["hold"]:
             return None
@@ -504,25 +638,31 @@ class Router:
         # This stops a previous owner from undoing a pending transfer.
         if kind != "complete" and name != task["assignee"]:
             return None
+        allowed = {"ack": in_flight, "complete": True,
+                   "blocked": in_flight or state == "acked",
+                   "reject": in_flight or state in ("acked", "blocked")}
+        if not allowed[kind]:
+            return None
+        self._lead(task["role"])
+        if not verified():
+            return "unverified"
         taken = {"owner": name, "owner_generation": agent["generation"], "assignee": name,
                  "ack_state": "acknowledged", "ack_by": None, "claim_token": None,
                  "lease_until": self.clock() + self.owner_lease}
-        if kind == "ack" and in_flight:
+        if kind == "ack":
             self._set(task_id, state="acked", next_action="owner: complete with evidence", **taken)
         elif kind == "complete":
             self._set(task_id, state="completed", evidence=evidence,
                       next_action="none: closed", **{**taken, "lease_until": None})
-        elif kind == "blocked" and (in_flight or state == "acked"):
+        elif kind == "blocked":
             self._set(task_id, state="blocked", next_action="lead: decide on blocked permission",
                       **taken)
-        elif kind == "reject" and in_flight:
+        elif in_flight:  # reject
             self._set(task_id, state="parked", assignee=None, ack_state="rejected",
                       claim_token=None, ack_by=None, next_action="lead: reassign or deny")
-        elif kind == "reject" and state in ("acked", "blocked"):
+        else:
             # Ownership stays until someone else acknowledges it.
             self._set(task_id, next_action="lead: transfer or cancel")
-        else:
-            return None
         self._attempt_end(attempt_id, {"reject": "rejected"}.get(kind, "delivered"))
         self._close_escalations(task_id, f"report:{kind}", "delivery_uncertain", "missed_ack",
                                 "undeliverable")
@@ -544,6 +684,8 @@ class Router:
             if report is None:
                 raise Conflict("no unresolved report with that id")
             _text(note, "note")
+            if accept and self.supervised:
+                raise Denied("supervised mode cannot accept unverified evidence; dismiss it")
             self.db.execute("UPDATE reports SET disposition=? WHERE id=?",
                             ("accepted" if accept else "dismissed", report_id))
             if accept:
@@ -695,9 +837,6 @@ class Router:
         self._attempt_end(task["attempt_id"], "uncertain", detail)
         self._set(task["id"], state="uncertain", claim_token=None, lease_until=None,
                   next_action="lead: reconcile delivery; do not resend blindly")
-        # Becoming uncertain does not itself revoke the operation already under way.
-        self.db.execute("UPDATE attempts SET revision=(SELECT revision FROM tasks WHERE id=?) "
-                        "WHERE id=?", (task["id"], task["attempt_id"]))
         self._escalate(task["id"], "delivery_uncertain", str(task["attempt_id"]))
 
     def _still_valid(self, task, attempt):
@@ -738,12 +877,13 @@ class Router:
 
     def renew_claim(self, task_id, claim_token):
         with self._tx():
-            done = self.db.execute(
-                "UPDATE tasks SET lease_until=? WHERE id=? AND claim_token=? "
-                "AND state IN ('claimed','sending') AND lease_until>?",
-                (self.clock() + self.claim_lease, task_id, claim_token, self.clock())).rowcount
-            if not done:
+            t = self._task(task_id)
+            if (t["state"] not in ("claimed", "sending") or t["claim_token"] != claim_token
+                    or t["lease_until"] <= self.clock()
+                    or not self._still_valid(t, self._attempt(t["attempt_id"]))):
                 raise Conflict("claim lost")
+            self.db.execute("UPDATE tasks SET lease_until=? WHERE id=?",
+                            (self.clock() + self.claim_lease, task_id))
 
     def send(self, task_id, claim_token, transport):
         with self._tx():
@@ -936,11 +1076,12 @@ class LocalInbox:
                 task = r._task(envelope["task"])
                 valid = (attempt["send_open"] and attempt["recipient"] == recipient
                          and envelope["recipient_generation"] == attempt["recipient_generation"]
-                         and task["state"] in ("sending", "uncertain")
+                         and task["state"] == "sending" and task["lease_until"] > r.clock()
                          and r._still_valid(task, attempt))
             else:
                 row = r._one("SELECT t.role FROM escalations e JOIN tasks t ON t.id=e.task_id "
-                             "WHERE e.id=? AND e.resolved_at IS NULL", envelope["escalation"])
+                             "WHERE e.id=? AND e.resolved_at IS NULL AND e.status='sending' "
+                             "AND e.lease_until>?", envelope["escalation"], r.clock())
                 lead = r._available_lead(row["role"]) if row else None
                 valid = (lead is not None and lead["name"] == recipient
                          and lead["generation"] == envelope["recipient_generation"])
