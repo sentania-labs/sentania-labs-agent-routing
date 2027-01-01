@@ -14,6 +14,7 @@ import json
 import re
 import time
 
+from .bindings import BindingUnavailable
 from .store import (SCHEMA, SCHEMA_VERSION, TERMINAL, Conflict, Denied, IdentityError,
                     NotDelivered, Router, RoutingError, _text, token_hash)
 
@@ -23,6 +24,12 @@ LABEL = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
 SUMMARY_LIMIT = 500
 LIVE = ("delivered", "acked", "blocked")
+# What a lead's process can be seen to be. The first three cannot recover unaided.
+UNAVAILABLE = ("gone", "channel-broken", "prompt-held", "unbound")
+CONDITIONS = UNAVAILABLE + ("ok", "absent")
+# Open escalations only the lead can answer, beyond what the task's state already says.
+OWED_ESCALATIONS = ("missed_deadline", "missed_ack", "abandoned_ownership", "child_missed_pickup")
+STALL = "stall-"
 
 EXTRA = """
 CREATE TABLE IF NOT EXISTS commitments(
@@ -58,6 +65,24 @@ CREATE TABLE IF NOT EXISTS return_attempts(
 CREATE TABLE IF NOT EXISTS correlations(
   incident_id TEXT PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
   attempt_id INTEGER NOT NULL REFERENCES attempts(id), picked_by TEXT, picked REAL);
+CREATE TABLE IF NOT EXISTS lead_watch(
+  task_id INTEGER NOT NULL REFERENCES tasks(id), attempt_id INTEGER NOT NULL, role TEXT NOT NULL,
+  generation TEXT NOT NULL, causes TEXT NOT NULL, since REAL NOT NULL, reconciled TEXT,
+  PRIMARY KEY(task_id, attempt_id, role));
+CREATE TABLE IF NOT EXISTS handoffs(
+  grant_id TEXT PRIMARY KEY REFERENCES grants(id), role TEXT NOT NULL,
+  origin_digest TEXT NOT NULL, since REAL NOT NULL, retired TEXT);
+CREATE TABLE IF NOT EXISTS stalls(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER REFERENCES tasks(id),
+  attempt_id INTEGER NOT NULL, role TEXT NOT NULL, generation TEXT NOT NULL, lead TEXT,
+  assignee TEXT, causes TEXT NOT NULL, condition TEXT NOT NULL, coordinator TEXT,
+  opened REAL NOT NULL, picked_by TEXT, picked REAL, resolved REAL, resolution TEXT,
+  evidence TEXT, grant_id TEXT REFERENCES handoffs(grant_id), origin_digest TEXT,
+  offered REAL NOT NULL, escalated REAL);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_stall
+  ON stalls(task_id, attempt_id, role) WHERE resolved IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS one_handoff_stall
+  ON stalls(grant_id) WHERE grant_id IS NOT NULL;
 """
 
 # Separate: it holds a ';' that the splitting above would cut.
@@ -263,8 +288,13 @@ class CommitmentRouter(Router):
                         row["incident_id"], resolution)
 
     def pickup_incident(self, token, incident_id, attempt_id):
-        """The lead has the incident. Only its wake obligation ends; no task changes."""
+        """The lead has the incident. Only its wake obligation ends; no task changes.
+
+        For a 'stall-' incident the caller is the designated coordinator instead.
+        """
         _exact(attempt_id)
+        if isinstance(incident_id, str) and incident_id.startswith(STALL):
+            return self._pickup_stall(token, incident_id, attempt_id)
         with self._tx():
             row = self._correlation(incident_id)
             if row is None:
@@ -308,6 +338,7 @@ class CommitmentRouter(Router):
         """Open incidents on this lead's own role: identifiers only, and nothing changes.
 
         `pickable` is what pickup_incident would require now. A stale one stays listed.
+        Stalled leads this lead coordinates for follow, marked `coordinating`.
         """
         with self._tx():
             lead = self._as_bound_lead(token)
@@ -318,7 +349,14 @@ class CommitmentRouter(Router):
                 "AND e.reason='incident_wake:'||c.incident_id "
                 "WHERE t.role=? AND c.picked IS NULL AND e.resolved_at IS NULL ORDER BY e.id",
                 lead["role"])
-            return [{**dict(row), "pickable": self._pickable(row)} for row in rows]
+            stalls = self._all(
+                "SELECT id, task_id, attempt_id, role FROM stalls WHERE coordinator=? "
+                "AND role!=? AND resolved IS NULL AND picked IS NULL ORDER BY id",
+                lead["name"], lead["role"])
+            return [{**dict(row), "pickable": self._pickable(row)} for row in rows] + [
+                {"incident_id": f"{STALL}{row['id']}", "task_id": row["task_id"],
+                 "attempt_id": row["attempt_id"], "role": row["role"], "pickable": True,
+                 "coordinating": True} for row in stalls]
 
     def ack_escalation(self, token, escalation_id, next_action, deadline):
         _exact(escalation_id)
@@ -328,6 +366,329 @@ class CommitmentRouter(Router):
             if found is not None and self._current_correlation(found):
                 raise Denied("use pickup_incident")
         super().ack_escalation(token, escalation_id, next_action, deadline)
+
+    # ---- stalled leads ----------------------------------------------------
+    #
+    # Observation only. Nothing in claim, send, report or close reads these tables,
+    # and nothing here writes a task, attempt, escalation or inbox row.
+
+    def _lead_causes(self, task):
+        """What the lead of this task's role owes now. None if it cannot act at all."""
+        if task["state"] in TERMINAL:
+            return set()
+        row = self._commitment(task["id"])
+        if not self._parent_open(row):
+            return None  # suspended by the parent: neither a stall nor a recovery
+        now, state, causes = self.clock(), task["state"], set()
+        sending = self._open_send(task["id"])
+        waiting = self._one(
+            "SELECT 1 FROM dependencies WHERE task_id=? AND satisfied IS NULL UNION ALL "
+            "SELECT 1 FROM decisions WHERE task_id=? AND answered IS NULL UNION ALL "
+            "SELECT 1 FROM commitments c JOIN tasks t ON t.id=c.task_id WHERE c.parent_id=? "
+            "AND t.state NOT IN ('completed','denied','cancelled')",
+            task["id"], task["id"], task["id"])
+        if task["hold"]:
+            causes.add("reconcile-report")
+        if (state == "uncertain"
+                or (state == "sending" and task["lease_until"] <= now)
+                or (state == "parked" and sending is not None and sending["send_lease"] <= now)):
+            causes.add("reconcile-delivery")
+        if task["authorization"] == "pending":
+            causes.add("authorize")
+        elif state == "blocked":
+            causes.add("decide-block")
+        elif state == "undeliverable":
+            causes.add("reassign")
+        elif not waiting and not task["hold"]:
+            if state == "acked" and row is not None and row["phase"] == "verifying":
+                causes.add("verify")
+            elif state == "parked" and task["assignee"] is None and sending is None:
+                causes.add("assign")
+        for found in self._all(
+                "SELECT c.* FROM correlations c JOIN escalations e ON e.task_id=c.task_id "
+                "AND e.episode=c.incident_id AND e.reason='incident_wake:'||c.incident_id "
+                "WHERE c.task_id=? AND c.picked IS NULL AND e.resolved_at IS NULL", task["id"]):
+            if self._current_correlation(found):
+                causes.add("pickup")
+        for found in self._all(
+                "SELECT reason FROM escalations WHERE task_id=? AND resolved_at IS NULL",
+                task["id"]):
+            if found["reason"] in OWED_ESCALATIONS:
+                causes.add(found["reason"])
+        return causes
+
+    def _bound_name(self, role):
+        try:
+            return self.bindings.binding(role)[0]
+        except BindingUnavailable:
+            return None
+
+    def _unfinished(self):
+        marks = ",".join("?" * len(TERMINAL))
+        return self._all(f"SELECT * FROM tasks WHERE state NOT IN ({marks}) ORDER BY id",
+                         *TERMINAL)
+
+    def outstanding(self, *, registrar):
+        """Read only: what leads owe, handoffs without a root, and attempts still
+        sending or uncertain."""
+        self._host(registrar)
+        with self._tx():
+            obligations = []
+            for task in self._unfinished():
+                causes = self._lead_causes(task)
+                if causes:
+                    obligations.append({
+                        "task_id": task["id"], "attempt_id": task["attempt_id"] or 0,
+                        "role": task["role"], "lead": self._bound_name(task["role"]),
+                        "causes": sorted(causes)})
+            attempts = [{
+                "task_id": r["task_id"], "attempt_id": r["id"], "role": r["role"],
+                "recipient": r["recipient"], "generation": r["recipient_generation"],
+                "state": r["state"], "current": r["current"] == r["id"],
+                "send_open": bool(r["send_open"]),
+                "expired": r["send_lease"] <= self.clock(),
+            } for r in self._all(
+                "SELECT a.*, t.role, t.state, t.attempt_id AS current FROM attempts a "
+                "JOIN tasks t ON t.id=a.task_id WHERE a.send_open=1 OR "
+                "(t.attempt_id=a.id AND t.state IN ('sending','uncertain')) ORDER BY a.id")]
+            handoffs = [
+                {"grant_id": g["id"], "role": g["role"], "origin_digest": _sha(g["route"])}
+                for g in self._all("SELECT * FROM grants ORDER BY id")
+                if not self._rooted(g, g["role"], _sha(g["route"]))
+                and not self._one("SELECT 1 FROM handoffs WHERE grant_id=? "
+                                  "AND retired IS NOT NULL", g["id"])]
+        return {"obligations": obligations, "attempts": attempts, "handoffs": handoffs}
+
+    def _open_stall(self, task_id, attempt_id, role):
+        return self._one("SELECT * FROM stalls WHERE task_id=? AND attempt_id=? AND role=? "
+                         "AND resolved IS NULL", task_id, attempt_id, role)
+
+    def _resolve_stall(self, stall_id, resolution, evidence=None):
+        self.db.execute("UPDATE stalls SET resolved=?, resolution=?, evidence=? "
+                        "WHERE id=? AND resolved IS NULL",
+                        (self.clock(), resolution, evidence, stall_id))
+
+    def watch_leads(self, leads, coordinators, stall_after, *, registrar):
+        """One atomic observation. Returns the open stall incidents.
+
+        leads: {lead name: (process generation or "", one of CONDITIONS)}, as the
+        host sees them; a lead left out is 'absent'. coordinators: {role: name},
+        who is never that role's lead or a member of it. A lead is stalled when it
+        is UNAVAILABLE, or has made no progress for `stall_after` seconds. A handoff
+        whose root is not recorded is watched the same way, by grant, and is overdue
+        past its deadline. An incident nobody picks up within `stall_after` is marked
+        once for the external monitor (see `monitor_view`).
+        """
+        self._host(registrar)
+        if type(stall_after) not in (int, float) or not stall_after >= 0:
+            raise RoutingError("stall_after must be a number of seconds")
+        if any(condition not in CONDITIONS for _, condition in leads.values()):
+            raise RoutingError("unknown lead condition")
+        with self._tx():
+            for role, name in coordinators.items():
+                if name == self._bound_name(role) or self._agent(name)["role"] == role:
+                    raise Denied("a coordinator must be independent of the role")
+            seen = set()
+            for task in self._unfinished():
+                causes = self._lead_causes(task)
+                key = (task["id"], task["attempt_id"] or 0, task["role"])
+                if causes is None:
+                    seen.add(key)
+                elif causes:
+                    seen.add(key)
+                    self._watch(task, key, causes, leads, coordinators.get(task["role"]),
+                                stall_after)
+            self._settle_stalls(seen)
+            self._watch_handoffs(leads, coordinators, stall_after)
+            self.db.execute(
+                "UPDATE stalls SET escalated=? WHERE resolved IS NULL AND picked IS NULL "
+                "AND escalated IS NULL AND offered<=?",
+                (self.clock(), self.clock() - stall_after))
+            return [dict(r) for r in self._all(
+                "SELECT * FROM stalls WHERE resolved IS NULL ORDER BY id")]
+
+    def _lead_seen(self, role, leads):
+        """(bound lead name, process generation, condition)."""
+        lead = self._bound_name(role)
+        generation, condition = leads.get(lead, ("", "absent"))
+        if self._available_lead(role) is None:
+            condition = "unbound"
+        return lead, generation, condition
+
+    def _offer_to(self, stall, coordinator):
+        """A replacement coordinator has acknowledged nothing. An escalation already
+        made is not made again."""
+        if stall["coordinator"] != coordinator:
+            self.db.execute("UPDATE stalls SET coordinator=?, offered=?, picked_by=NULL, "
+                            "picked=NULL WHERE id=?", (coordinator, self.clock(), stall["id"]))
+
+    def _rooted(self, grant, role, origin_digest):
+        """The router's own record shows the root this exact handoff asked for."""
+        if grant["task_id"] is None:
+            return False
+        row = self._one(
+            "SELECT t.role, t.origin, c.parent_id FROM tasks t JOIN commitments c "
+            "ON c.task_id=t.id WHERE t.id=?", grant["task_id"])
+        return (row is not None and row["parent_id"] is None
+                and grant["role"] == row["role"] == role
+                and _sha(grant["route"]) == _sha(row["origin"]) == origin_digest)
+
+    def _watch_handoffs(self, leads, coordinators, stall_after):
+        """Inside a transaction. One incident per grant, ever: a replaced lead process
+        does not raise another."""
+        now = self.clock()
+        for grant in self._all("SELECT * FROM grants ORDER BY id"):
+            held = self._one("SELECT * FROM handoffs WHERE grant_id=?", grant["id"])
+            if held is not None and held["retired"] is not None:
+                continue
+            role, digest, since = (
+                (held["role"], held["origin_digest"], held["since"]) if held is not None
+                else (grant["role"], _sha(grant["route"]), now))
+            stall = self._one("SELECT * FROM stalls WHERE grant_id=? AND resolved IS NULL",
+                              grant["id"])
+            if self._rooted(grant, role, digest):
+                if held is not None:
+                    self.db.execute("UPDATE handoffs SET retired='recovered' WHERE grant_id=?",
+                                    (grant["id"],))
+                if stall is not None:
+                    self._resolve_stall(stall["id"], "recovered")
+                continue
+            if held is None:
+                self.db.execute("INSERT INTO handoffs(grant_id,role,origin_digest,since) "
+                                "VALUES(?,?,?,?)", (grant["id"], role, digest, since))
+            lead, generation, condition = self._lead_seen(role, leads)
+            coordinator = coordinators.get(role)
+            if stall is not None:
+                self.db.execute(
+                    "UPDATE stalls SET condition=?, generation=?, lead=? WHERE id=?",
+                    (condition, stall["generation"] or generation, lead, stall["id"]))
+                self._offer_to(stall, coordinator)
+            elif (condition in UNAVAILABLE or now - since >= stall_after
+                    or now >= grant["deadline"]):
+                self.db.execute(
+                    "INSERT INTO stalls(attempt_id,role,generation,lead,causes,condition,"
+                    "coordinator,opened,offered,grant_id,origin_digest) "
+                    "VALUES(0,?,?,?,'record-root',?,?,?,?,?,?)",
+                    (role, generation, lead, condition, coordinator, now, now, grant["id"],
+                     digest))
+                self._log(None, "router", "lead_stalled", "record-root")
+
+    def monitor_view(self, *, registrar):
+        """Read only, for the external monitor: open incidents whose coordinator
+        pickup was missed. Identifiers and digests, never content."""
+        self._host(registrar)
+        fields = ("role", "task_id", "attempt_id", "grant_id", "origin_digest",
+                  "coordinator", "picked_by", "opened", "escalated")
+        return [{"incident_id": f"{STALL}{r['id']}", **{f: r[f] for f in fields}}
+                for r in self._all("SELECT * FROM stalls WHERE resolved IS NULL AND "
+                                   "escalated IS NOT NULL ORDER BY id")]
+
+    def _watch(self, task, key, causes, leads, coordinator, stall_after):
+        """Inside a transaction: one outstanding obligation."""
+        now = self.clock()
+        lead, generation, condition = self._lead_seen(task["role"], leads)
+        marker = ",".join(sorted(causes))
+        watch = self._one(
+            "SELECT * FROM lead_watch WHERE task_id=? AND attempt_id=? AND role=?", *key)
+        since, reconciled = now, None
+        if watch is not None:
+            before = set(watch["causes"].split(","))
+            replaced = bool(generation and watch["generation"]
+                            and generation != watch["generation"])
+            # Something discharged, or a new process: the grace period starts again.
+            # Another obligation piling up does not restart it.
+            if not (before - causes or replaced):
+                since = watch["since"]
+            if before == causes and not replaced:
+                reconciled = watch["reconciled"]
+            generation = generation or watch["generation"]
+        self.db.execute("INSERT OR REPLACE INTO lead_watch VALUES(?,?,?,?,?,?,?)",
+                        (*key, generation, marker, since, reconciled))
+        due = condition in UNAVAILABLE or now - since >= stall_after
+        stall = self._open_stall(*key)
+        if (stall is not None and due and generation and stall["generation"]
+                and stall["generation"] != generation):
+            # Replaced in the same transaction: the obligation is never left uncovered.
+            self._resolve_stall(stall["id"], "superseded")
+            stall = None
+        if stall is not None:
+            self.db.execute(
+                "UPDATE stalls SET causes=?, condition=?, generation=?, lead=? WHERE id=?",
+                (marker, condition, stall["generation"] or generation, lead, stall["id"]))
+            self._offer_to(stall, coordinator)
+        elif due and reconciled is None:
+            self.db.execute(
+                "INSERT INTO stalls(task_id,attempt_id,role,generation,lead,assignee,causes,"
+                "condition,coordinator,opened,offered) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (*key, generation, lead, task["assignee"], marker, condition, coordinator, now,
+                 now))
+            self._log(task["id"], "router", "lead_stalled", marker)
+
+    def _settle_stalls(self, seen):
+        """Inside a transaction: close what the router's own record shows is over."""
+        for stall in self._all("SELECT * FROM stalls WHERE resolved IS NULL "
+                               "AND grant_id IS NULL"):
+            if (stall["task_id"], stall["attempt_id"], stall["role"]) in seen:
+                continue
+            task = self._task(stall["task_id"])
+            replaced = (task["state"] in ("denied", "cancelled")
+                        or (stall["attempt_id"]
+                            and (task["attempt_id"] or 0) != stall["attempt_id"])
+                        or (stall["assignee"] and task["assignee"] != stall["assignee"]))
+            self._resolve_stall(stall["id"], "superseded" if replaced else "recovered")
+        for watch in self._all("SELECT task_id, attempt_id, role FROM lead_watch"):
+            if tuple(watch) not in seen:
+                self.db.execute("DELETE FROM lead_watch WHERE task_id=? AND attempt_id=? "
+                                "AND role=?", tuple(watch))
+
+    def _stall(self, incident_id, attempt_id):
+        """The open stall with exactly this identifier and attempt."""
+        number = str(incident_id)[len(STALL):]
+        row = None
+        if str(incident_id).startswith(STALL) and number.isdigit() and len(number) < 19:
+            row = self._one("SELECT * FROM stalls WHERE id=? AND resolved IS NULL", int(number))
+        if row is None or row["attempt_id"] != attempt_id:
+            raise Conflict("no open incident for that attempt")
+        return row
+
+    def _as_coordinator(self, token, stall):
+        lead = self._as_bound_lead(token)
+        if lead["name"] != stall["coordinator"] or lead["role"] == stall["role"]:
+            raise IdentityError("only the designated coordinator may do this")
+        return lead["name"]
+
+    def _pickup_stall(self, token, incident_id, attempt_id):
+        """Acknowledges responsibility. The incident stays open."""
+        with self._tx():
+            stall = self._stall(incident_id, attempt_id)
+            name = self._as_coordinator(token, stall)
+            if stall["picked"] is None:
+                self.db.execute("UPDATE stalls SET picked_by=?, picked=? WHERE id=?",
+                                (name, self.clock(), stall["id"]))
+                self._log(stall["task_id"], name, "stall_pickup", incident_id)
+
+    def reconcile_stall(self, incident_id, attempt_id, evidence, *, token=None, registrar=None):
+        """The coordinator, or the host, states that this has been dealt with.
+
+        Only the incident closes: no task, attempt or send changes. It is not raised
+        again for the same process and the same obligations.
+        """
+        _exact(attempt_id)
+        _text(evidence, "evidence")
+        with self._tx():
+            stall = self._stall(incident_id, attempt_id)
+            if token is None:
+                self._host(registrar)
+                name = "host"
+            else:
+                name = self._as_coordinator(token, stall)
+            self._resolve_stall(stall["id"], "reconciled", evidence)
+            self.db.execute(
+                "UPDATE lead_watch SET reconciled=causes WHERE task_id=? AND attempt_id=? "
+                "AND role=?", (stall["task_id"], stall["attempt_id"], stall["role"]))
+            self.db.execute("UPDATE handoffs SET retired='reconciled' WHERE grant_id=?",
+                            (stall["grant_id"],))
+            self._log(stall["task_id"], name, "stall_reconciled", incident_id)
 
     # ---- opening ----------------------------------------------------------
 

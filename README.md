@@ -122,6 +122,26 @@ router.report(token, task_id, attempt_id, kind, evidence, report_key,
 - `lead_ready` and `lead_incidents` are for the currently bound lead only. The list covers
   open, unpicked incidents on that lead's role, holds no prose and changes nothing.
 
+## Stalled leads
+
+Host only, on `CommitmentRouter`, and observation only: nothing here changes a task,
+attempt, escalation or inbox, or what may be claimed or sent.
+
+- `outstanding(registrar=)` reads what leads owe and which attempts are still sending
+  or uncertain.
+- `watch_leads(leads, coordinators, stall_after, registrar=)` records, atomically, one
+  open incident per task, attempt and role for a lead that is unavailable or makes no
+  progress, with the lead's process generation. The coordinator is never that role's
+  lead or member. The host must call it; nothing schedules it.
+- The coordinator sees it in `lead_incidents` and takes it with `pickup_incident`,
+  which only acknowledges. It closes when nothing is owed (`recovered`), when the
+  attempt, assignee or lead process is replaced (`superseded`), or by
+  `reconcile_stall` (`reconciled`).
+- A grant with no recorded root is watched the same way, by grant id, role and route
+  digest: one incident per grant, closed only by a matching root or `reconcile_stall`.
+- An incident not picked up within `stall_after` is marked once;
+  `monitor_view(registrar=)` reads those for a monitor outside every role.
+
 ## Holds
 
 A late completion or block puts the task on hold. While held, nothing is dispatched and no
