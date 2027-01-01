@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 
-from routing import NotDelivered, Router, RoutingError, StaticBindings
+from routing import BindingUnavailable, NotDelivered, Router, RoutingError, StaticBindings
 from routing.commitments import CommitmentRouter
 from routing.store import Conflict, Denied, LocalInbox
 
@@ -122,6 +122,31 @@ class CommitmentTest(unittest.TestCase):
 
     def reasons(self, task):
         return [e["reason"] for e in self.router.show(task)["escalations"]]
+
+    def test_lead_view_is_scoped_current_and_survives_restart(self):
+        task = self.root()
+        attempt = self.dispatch(task)
+        self.assertTrue(self.router.correlate_incident(
+            "inc-1", "ann", task, attempt, registrar=self.host))
+        self.router.process_check = lambda *args: True
+        wanted = [{"incident_id": "inc-1", "task_id": task, "attempt_id": attempt,
+                   "role": "build", "pickable": True}]
+        before = self.router.show(task)
+        self.assertEqual(self.router.lead_incidents("boss-token"), wanted)
+        self.assertEqual(self.router.lead_incidents("exec-token"), [])
+        self.assertEqual(self.router.show(task), before)
+        for call in (self.router.lead_incidents, self.router.lead_ready):
+            with self.assertRaises(RoutingError):
+                call(self.worker)
+        # A restart has no process check until the host supplies one.
+        self.router.close()
+        self.router = self.open_router()
+        self.assertEqual(self.router.lead_incidents("boss-token"),
+                         [{**wanted[0], "pickable": False}])
+        self.router.bindings = StaticBindings({"build": ("boss", digest("rotated"))})
+        for call in (self.router.lead_incidents, self.router.lead_ready):
+            with self.assertRaises(BindingUnavailable):
+                call("boss-token")
 
     def test_direct_root_needs_the_lead_and_the_return(self):
         task = self.root()

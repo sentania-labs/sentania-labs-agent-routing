@@ -14,8 +14,8 @@ import json
 import re
 import time
 
-from .store import (SCHEMA, SCHEMA_VERSION, TERMINAL, Conflict, Denied, NotDelivered, Router,
-                    RoutingError, _text)
+from .store import (SCHEMA, SCHEMA_VERSION, TERMINAL, Conflict, Denied, IdentityError,
+                    NotDelivered, Router, RoutingError, _text, token_hash)
 
 COMMITMENT_VERSION = 3000 + SCHEMA_VERSION
 ROUTE = re.compile(r"[a-z][a-z0-9-]{0,15}:[A-Za-z0-9._/-]{1,80}\Z")
@@ -286,6 +286,39 @@ class CommitmentRouter(Router):
         """Who picked it up, or None."""
         row = self._correlation(incident_id)
         return row and row["picked_by"]
+
+    # ---- the bound lead's own view ----------------------------------------
+
+    def _as_bound_lead(self, token):
+        """The currently enrolled lead holding the bound token. Inside a transaction."""
+        agent = self._verify(token)
+        lead, digest = self._bound(agent["role"])
+        if agent["name"] != lead["name"] or token_hash(token) != digest:
+            raise IdentityError(f"only the {agent['role']} lead may do this")
+        return lead
+
+    def lead_ready(self, token):
+        """The lead can take notifications. Decides and dispatches nothing by itself."""
+        with self._tx():
+            lead = self._as_bound_lead(token)
+            self.db.execute("UPDATE agents SET status='idle', reserved_by=NULL WHERE name=?",
+                            (lead["name"],))
+
+    def lead_incidents(self, token):
+        """Open incidents on this lead's own role: identifiers only, and nothing changes.
+
+        `pickable` is what pickup_incident would require now. A stale one stays listed.
+        """
+        with self._tx():
+            lead = self._as_bound_lead(token)
+            rows = self._all(
+                "SELECT c.incident_id, c.task_id, c.attempt_id, t.role FROM correlations c "
+                "JOIN tasks t ON t.id=c.task_id "
+                "JOIN escalations e ON e.task_id=c.task_id AND e.episode=c.incident_id "
+                "AND e.reason='incident_wake:'||c.incident_id "
+                "WHERE t.role=? AND c.picked IS NULL AND e.resolved_at IS NULL ORDER BY e.id",
+                lead["role"])
+            return [{**dict(row), "pickable": self._pickable(row)} for row in rows]
 
     def ack_escalation(self, token, escalation_id, next_action, deadline):
         _exact(escalation_id)

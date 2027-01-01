@@ -119,6 +119,8 @@ router.report(token, task_id, attempt_id, kind, evidence, report_key,
   Pickup also needs the host's `process_check`: the worker's live process must be the one
   the attempt was dispatched to.
 - A worker's report on the current attempt ends that attempt's `wake_unavailable` only.
+- `lead_ready` and `lead_incidents` are for the currently bound lead only. The list covers
+  open, unpicked incidents on that lead's role, holds no prose and changes nothing.
 
 ## Holds
 
